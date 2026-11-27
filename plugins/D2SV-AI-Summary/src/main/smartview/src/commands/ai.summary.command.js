@@ -97,11 +97,13 @@ define([
         }
       }
 
-      // If response is a JSON string, extract the summary property
+      // If response is a JSON string, extract the text/summary property
       var displayText = rawSummary;
       try {
         var parsed = JSON.parse(rawSummary);
-        if (parsed.summary) {
+        if (parsed.text) {
+          displayText = parsed.text;
+        } else if (parsed.summary) {
           displayText = parsed.summary;
         } else if (parsed.response) {
           displayText = parsed.response;

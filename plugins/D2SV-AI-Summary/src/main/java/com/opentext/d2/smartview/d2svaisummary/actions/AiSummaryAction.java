@@ -8,7 +8,6 @@ import com.emc.d2fs.utils.AttributeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -18,21 +17,287 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class AiSummaryAction implements IPluginAction {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(AiSummaryAction.class);
 
-    // AI Service URL resolution (System property > Environment variable > localhost fallback)
-    private static String getAiServiceUrl() {
-        String url = System.getProperty("ai.service.url");
-        if (url == null || url.trim().isEmpty()) {
-            url = System.getenv("AI_SERVICE_URL");
+    // Chunking thresholds for enterprise Map-Reduce summarization
+    private static final int SINGLE_PASS_MAX_CHARS = 60_000;
+    private static final int CHUNK_SIZE_CHARS = 50_000;
+    private static final int CHUNK_OVERLAP_CHARS = 500;
+    private static final int MAX_CHUNKS = 10;
+    private static final int MAX_PARALLEL_CALLS = 3;
+
+    private static final String EXECUTIVE_SUMMARY_PROMPT =
+            "Provide a clear, concise executive summary of the document content provided.\n\n" +
+            "Structure your response using these sections:\n" +
+            "1. Executive Overview: 2-3 sentences summarizing the document's main purpose and conclusion.\n" +
+            "2. Key Points & Findings: Bullet points covering the most important facts, legal/compliance points, or decisions.\n" +
+            "3. Action Items & Obligations: Any required next steps, owners, or deadlines mentioned (state \"None specified\" if none appear).\n" +
+            "4. Key Risks or Open Questions: Any risks, caveats, or unresolved issues noted in the text (omit if none).\n\n" +
+            "Base your summary strictly on the provided text without adding outside assumptions.";
+
+    private static String getConfig(String sysProp, String envVar, String defaultVal) {
+        String val = System.getProperty(sysProp);
+        if (val == null || val.trim().isEmpty()) {
+            val = System.getenv(envVar);
         }
-        if (url == null || url.trim().isEmpty()) {
-            url = "http://localhost:5000/api/summarize";
+        if (val == null || val.trim().isEmpty()) {
+            val = defaultVal;
         }
-        return url.trim();
+        return val.trim();
+    }
+
+    // Called by D2ActionService via reflection for U4Generic dynamic actions
+    public List<Attribute> execute(D2fsContext context) throws Exception {
+        List<Attribute> returnAttributes = new ArrayList<>();
+
+        IDfSysObject sysObject = (IDfSysObject) context.getFirstObject();
+        if (sysObject == null) {
+            LOGGER.error("AiSummaryAction: No document found in context.");
+            returnAttributes.add(AttributeUtils.createAttribute("summary", "{\"text\":\"No document found in context.\"}"));
+            return returnAttributes;
+        }
+
+        String objectName = sysObject.getObjectName();
+        String objectId = sysObject.getObjectId().getId();
+        String contentType = sysObject.getContentType();
+        LOGGER.info("AiSummaryAction: Processing [{}] (ID: {}, format: {})", objectName, objectId, contentType);
+
+        // 1. Extract clean text: prefer Documentum 'crtext' rendition if available, else parse DOCX/PDF stream
+        String extractedText = "";
+        try (InputStream crtextStream = sysObject.getContentEx("crtext", 0)) {
+            if (crtextStream != null) {
+                extractedText = DocumentTextExtractor.extract(crtextStream, objectName + ".txt", "crtext");
+                LOGGER.info("AiSummaryAction: Extracted {} chars from 'crtext' rendition for [{}]", extractedText.length(), objectId);
+            }
+        } catch (Exception ignored) {
+            // No crtext rendition available; fall back to primary content stream
+        }
+
+        if (extractedText.isEmpty()) {
+            try (InputStream inputStream = sysObject.getContent()) {
+                extractedText = DocumentTextExtractor.extract(inputStream, objectName, contentType);
+                LOGGER.info("AiSummaryAction: Extracted {} chars from primary stream ({}) for [{}]", extractedText.length(), contentType, objectId);
+            } catch (Exception e) {
+                LOGGER.warn("Could not extract document content for [{}]: {}", objectId, e.getMessage(), e);
+            }
+        }
+
+        if (extractedText.isEmpty()) {
+            String emptyMsg = "No readable text could be extracted from \"" + objectName + "\" (ID: " + objectId + "). " +
+                    "If this is a scanned/image-only PDF, OCR is required before summarization.";
+            returnAttributes.add(AttributeUtils.createAttribute("summary", "{\"text\":\"" + escapeJson(emptyMsg) + "\"}"));
+            return returnAttributes;
+        }
+
+        // 2. Summarize via Single-Pass or Map-Reduce depending on document size
+        String aiServiceUrl = getConfig("ai.service.url", "AI_SERVICE_URL", "http://10.176.135.247:8010/execute");
+        String systemName = getConfig("ai.system.name", "AI_SYSTEM_NAME", "Legal");
+        String userId = getConfig("ai.user.id", "AI_USER_ID", "");
+        String jwtToken = getConfig("ai.jwt.token", "AI_JWT_TOKEN", "");
+        String model = getConfig("ai.model", "AI_MODEL", "Bedrock Claude Opus 5.5");
+
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(15))
+                .build();
+
+        String summaryResponseJson;
+        try {
+            if (extractedText.length() <= SINGLE_PASS_MAX_CHARS) {
+                LOGGER.info("AiSummaryAction: Single-pass summarization ({} chars) for [{}]", extractedText.length(), objectId);
+                summaryResponseJson = callAiExecute(
+                        client, aiServiceUrl, systemName, userId, jwtToken, model,
+                        objectId, extractedText, EXECUTIVE_SUMMARY_PROMPT
+                );
+            } else {
+                LOGGER.info("AiSummaryAction: Map-Reduce summarization ({} chars) for [{}]", extractedText.length(), objectId);
+                summaryResponseJson = summarizeWithMapReduce(
+                        client, aiServiceUrl, systemName, userId, jwtToken, model,
+                        objectId, objectName, extractedText
+                );
+            }
+        } catch (Exception ex) {
+            LOGGER.error("Error communicating with AI Service at [{}]", aiServiceUrl, ex);
+            String fallback = "[Document Extracted Successfully]\n\n" +
+                    "• Document: " + objectName + "\n" +
+                    "• Document ID: " + objectId + "\n" +
+                    "• Format: " + contentType + "\n" +
+                    "• Extracted Text: " + extractedText.length() + " characters\n\n" +
+                    "Note: AI Service (" + aiServiceUrl + ") returned an error: " + ex.getMessage();
+            summaryResponseJson = "{\"text\":\"" + escapeJson(fallback) + "\"}";
+        }
+
+        returnAttributes.add(AttributeUtils.createAttribute("summary", summaryResponseJson));
+        return returnAttributes;
+    }
+
+    private String summarizeWithMapReduce(
+            HttpClient client, String aiServiceUrl, String systemName,
+            String userId, String jwtToken, String model,
+            String objectId, String objectName, String fullText) throws Exception {
+
+        List<String> chunks = chunkText(fullText, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS, MAX_CHUNKS);
+        int totalChunks = chunks.size();
+        boolean truncated = fullText.length() > (MAX_CHUNKS * CHUNK_SIZE_CHARS);
+
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(MAX_PARALLEL_CALLS, totalChunks));
+        try {
+            List<CompletableFuture<String>> futures = new ArrayList<>();
+            for (int i = 0; i < totalChunks; i++) {
+                final int partNum = i + 1;
+                final String chunk = chunks.get(i);
+                final String mapPrompt = String.format(
+                        "You are summarizing Section %d of %d of document \"%s\". " +
+                        "Extract all key facts, legal/compliance findings, obligations, action items, dates, and risks from this section concisely in bullet points.",
+                        partNum, totalChunks, objectName
+                );
+                futures.add(CompletableFuture.supplyAsync(() -> {
+                    try {
+                        String respJson = callAiExecute(
+                                client, aiServiceUrl, systemName, userId, jwtToken, model,
+                                objectId + "_part" + partNum, chunk, mapPrompt
+                        );
+                        return extractJsonStringField(respJson, "text");
+                    } catch (Exception e) {
+                        throw new RuntimeException("Section " + partNum + " failed: " + e.getMessage(), e);
+                    }
+                }, pool));
+            }
+
+            StringBuilder combinedSummaries = new StringBuilder();
+            for (int i = 0; i < futures.size(); i++) {
+                String sectionSummary = futures.get(i).join();
+                combinedSummaries.append("=== Section ").append(i + 1).append(" of ").append(totalChunks).append(" ===\n")
+                        .append(sectionSummary).append("\n\n");
+            }
+
+            if (truncated) {
+                combinedSummaries.append("[Note: Document exceeded ").append(MAX_CHUNKS)
+                        .append(" sections; only the first ").append(MAX_CHUNKS * CHUNK_SIZE_CHARS)
+                        .append(" characters were analyzed.]\n");
+            }
+
+            String reducePrompt = "Below are section-by-section summaries of a large document. " +
+                    "Synthesize them into one cohesive, non-redundant executive summary.\n\n" +
+                    EXECUTIVE_SUMMARY_PROMPT;
+
+            return callAiExecute(
+                    client, aiServiceUrl, systemName, userId, jwtToken, model,
+                    objectId, combinedSummaries.toString(), reducePrompt
+            );
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    private String callAiExecute(
+            HttpClient client, String aiServiceUrl, String systemName,
+            String userId, String jwtToken, String model,
+            String documentId, String text, String prompt) throws Exception {
+
+        String correlationId = UUID.randomUUID().toString();
+        String jsonPayload = String.format(
+                "{\"corelationId\":\"%s\",\"systemName\":\"%s\",\"userId\":\"%s\",\"jwtToken\":\"%s\"," +
+                "\"text\":\"%s\",\"prompt\":\"%s\",\"documentId\":\"%s\",\"model\":\"%s\"}",
+                escapeJson(correlationId),
+                escapeJson(systemName),
+                escapeJson(userId),
+                escapeJson(jwtToken),
+                escapeJson(text),
+                escapeJson(prompt),
+                escapeJson(documentId),
+                escapeJson(model)
+        );
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(aiServiceUrl))
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(120))
+                .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
+                .build();
+
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() >= 200 && response.statusCode() < 300) {
+            return response.body();
+        }
+        throw new RuntimeException("HTTP " + response.statusCode() + ": " + response.body());
+    }
+
+    static List<String> chunkText(String text, int chunkSize, int overlap, int maxChunks) {
+        List<String> chunks = new ArrayList<>();
+        int start = 0;
+        int len = text.length();
+
+        while (start < len && chunks.size() < maxChunks) {
+            int end = Math.min(start + chunkSize, len);
+            if (end < len) {
+                int breakPos = text.lastIndexOf("\n\n", end);
+                if (breakPos <= start + (chunkSize / 2)) {
+                    breakPos = text.lastIndexOf('\n', end);
+                }
+                if (breakPos <= start + (chunkSize / 2)) {
+                    breakPos = text.lastIndexOf(". ", end);
+                }
+                if (breakPos > start + (chunkSize / 2)) {
+                    end = breakPos + 1;
+                }
+            }
+            chunks.add(text.substring(start, end).trim());
+            if (end >= len) {
+                break;
+            }
+            start = Math.max(end - overlap, start + 1);
+        }
+        return chunks;
+    }
+
+    static String extractJsonStringField(String json, String fieldName) {
+        if (json == null) {
+            return "";
+        }
+        Pattern pattern = Pattern.compile("\"" + Pattern.quote(fieldName) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+        Matcher matcher = pattern.matcher(json);
+        if (matcher.find()) {
+            return unescapeJson(matcher.group(1));
+        }
+        return json;
+    }
+
+    private static String unescapeJson(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char next = s.charAt(++i);
+                switch (next) {
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'u':
+                        if (i + 4 < s.length()) {
+                            sb.append((char) Integer.parseInt(s.substring(i + 1, i + 5), 16));
+                            i += 4;
+                        }
+                        break;
+                    default: sb.append(next); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String escapeJson(String s) {
@@ -59,91 +324,5 @@ public class AiSummaryAction implements IPluginAction {
             }
         }
         return sb.toString();
-    }
-
-    // Called by D2ActionService via reflection for U4Generic dynamic actions
-    public List<Attribute> execute(D2fsContext context) throws Exception {
-        List<Attribute> returnAttributes = new ArrayList<>();
-
-        // 1. Get the selected Documentum object
-        IDfSysObject sysObject = (IDfSysObject) context.getFirstObject();
-        if (sysObject == null) {
-            LOGGER.error("AiSummaryAction: No document found in context.");
-            returnAttributes.add(AttributeUtils.createAttribute("summary", "{\"error\":\"No document found in context.\"}"));
-            return returnAttributes;
-        }
-
-        String objectName = sysObject.getObjectName();
-        String objectId = sysObject.getObjectId().getId();
-        LOGGER.info("AiSummaryAction: Processing document [{}] with ID [{}]", objectName, objectId);
-
-        // 2. Extract content stream from Documentum filestore
-        String fullContentText = "";
-        try (InputStream inputStream = sysObject.getContent()) {
-            if (inputStream != null) {
-                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                byte[] data = new byte[8192];
-                int nRead;
-                // Read up to 2MB to keep payload manageable for AI model
-                int totalBytes = 0;
-                while ((nRead = inputStream.read(data, 0, data.length)) != -1 && totalBytes < 2 * 1024 * 1024) {
-                    buffer.write(data, 0, nRead);
-                    totalBytes += nRead;
-                }
-                buffer.flush();
-                fullContentText = buffer.toString(StandardCharsets.UTF_8);
-            }
-        } catch (Exception e) {
-            LOGGER.warn("Could not read text stream directly, passing metadata: {}", e.getMessage());
-        }
-
-        // 3. Build JSON payload
-        String jsonPayload = String.format(
-            "{\"objectId\":\"%s\", \"objectName\":\"%s\", \"content\":\"%s\"}",
-            escapeJson(objectId), escapeJson(objectName), escapeJson(fullContentText)
-        );
-
-        // 4. Send HTTP POST to AI service
-        String aiServiceUrl = getAiServiceUrl();
-        String summaryResult;
-        LOGGER.info("AiSummaryAction: Calling AI service at [{}]...", aiServiceUrl);
-
-        try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(10))
-                    .build();
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(aiServiceUrl))
-                    .header("Content-Type", "application/json")
-                    .timeout(Duration.ofSeconds(60))
-                    .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
-                    .build();
-
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-            if (response.statusCode() == 200) {
-                summaryResult = response.body();
-                LOGGER.info("AiSummaryAction: Received AI response successfully.");
-            } else {
-                summaryResult = "{\"summary\":\"AI Service error (HTTP " + response.statusCode() + "): " + escapeJson(response.body()) + "\"}";
-                LOGGER.error("AI service error: {}", summaryResult);
-            }
-        } catch (Exception ex) {
-            LOGGER.error("Error communicating with AI Service at [{}]", aiServiceUrl, ex);
-            // Informative message showing content extraction worked and how to configure AI endpoint
-            summaryResult = "{\"summary\":\"[Document Extracted Successfully]\\n\\n" +
-                    "• Document: " + escapeJson(objectName) + "\\n" +
-                    "• Document ID: " + escapeJson(objectId) + "\\n" +
-                    "• Content Extracted: " + fullContentText.length() + " characters\\n\\n" +
-                    "Note: The AI Service endpoint (" + escapeJson(aiServiceUrl) + ") is currently unreachable (" + escapeJson(ex.getMessage()) + ").\\n\\n" +
-                    "To point to your real AI model API, configure the endpoint using System Property -Dai.service.url=http://your-server:port/api/summarize or Environment Variable AI_SERVICE_URL in your Tomcat startup.\"}";
-        }
-
-        // 5. Return the summary attribute to SmartView with type DF_STRING (type=2)
-        Attribute summaryAttr = AttributeUtils.createAttribute("summary", summaryResult);
-        returnAttributes.add(summaryAttr);
-
-        return returnAttributes;
     }
 }

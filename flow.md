@@ -85,7 +85,8 @@ All plugin code is located in **`plugins/D2SV-AI-Summary`**:
 | 2 | [`plugins/D2SV-AI-Summary/pom.xml`](plugins/D2SV-AI-Summary/pom.xml) | Submodule POM | Configures Antrun Grunt compile, resource bundling, and packaging into `dist/D2SV-AI-Summary-1.0.0.jar`. |
 | 3 | [`src/main/resources/xml/unitymenu/MenuContextDelta.xml`](plugins/D2SV-AI-Summary/src/main/resources/xml/unitymenu/MenuContextDelta.xml) | XML Delta | Injects `<menuitem id="ai_summary">` into `MenuContext`, enforces `<condition class="...IsDocument">`, and maps to `U4Generic`. |
 | 4 | [`src/main/resources/strings/menu/MenuContext/MenuContext_en.properties`](plugins/D2SV-AI-Summary/src/main/resources/strings/menu/MenuContext/MenuContext_en.properties) | Properties | English label: `ai_summary = AI Summary`. |
-| 5 | [`src/main/java/.../actions/AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java) | Java | Extracts document stream via DFC, POSTs to AI endpoint, and returns typed attribute (`DF_STRING`). |
+| 5 | [`src/main/java/.../actions/DocumentTextExtractor.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/DocumentTextExtractor.java) | Java | Extracts & normalizes text from `.docx` (OpenXML), `.pdf` (PDFBox via reflection or pure-Java fallback), and plain text streams. |
+| 6 | [`src/main/java/.../actions/AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java) | Java | Checks `crtext` / `DocumentTextExtractor`, runs Single-Pass or Map-Reduce chunked POSTs to `/execute`, and returns `DF_STRING`. |
 | 6 | [`src/main/java/.../D2SVAiSummaryPlugin.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/D2SVAiSummaryPlugin.java) | Java | Implements `ID2fsPlugin` for runtime discovery by D2FS plugin manager. |
 | 7 | [`src/main/resources/smartview/SmartView.properties`](plugins/D2SV-AI-Summary/src/main/resources/smartview/SmartView.properties) | Properties | Binds Java plugin to UI namespace `d2svaisummary` and bundle `d2svaisummary-bundle`. |
 | 8 | [`src/main/smartview/src/d2svaisummary-init.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/d2svaisummary-init.js) | JS Init Hook | Raw IIFE script loaded by SmartView on page boot to hold startup, register extensions, and register bundle index. |
@@ -146,47 +147,17 @@ SmartView loads all plugin `*-init.js` files as raw `<script>` tags **before Req
 
 ---
 
-### C. The Server-Side Action (`AiSummaryAction.java`)
-```java
-public class AiSummaryAction implements IPluginAction {
-
-    public List<Attribute> execute(D2fsContext context) throws Exception {
-        List<Attribute> returnAttributes = new ArrayList<>();
-
-        // 1. Retrieve the selected document
-        IDfSysObject sysObject = (IDfSysObject) context.getFirstObject();
-        String objectName = sysObject.getObjectName();
-        String objectId = sysObject.getObjectId().getId();
-
-        // 2. Extract content stream from Documentum filestore
-        String fullContentText = "";
-        try (InputStream inputStream = sysObject.getContent()) {
-            if (inputStream != null) {
-                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                byte[] data = new byte[8192];
-                int nRead, total = 0;
-                while ((nRead = inputStream.read(data, 0, data.length)) != -1 && total < 2 * 1024 * 1024) {
-                    buffer.write(data, 0, nRead);
-                    total += nRead;
-                }
-                fullContentText = buffer.toString(StandardCharsets.UTF_8);
-            }
-        } catch (Exception e) { ... }
-
-        // 3. Build JSON & Send HTTP POST to Internal AI Service
-        String jsonPayload = String.format("{\"objectId\":\"%s\", \"objectName\":\"%s\", \"content\":\"%s\"}",
-            escapeJson(objectId), escapeJson(objectName), escapeJson(fullContentText));
-        
-        // 4. POST to AI endpoint...
-        
-        // 5. Return typed String attribute (type=2 / DF_STRING)
-        Attribute summaryAttr = AttributeUtils.createAttribute("summary", summaryResult);
-        returnAttributes.add(summaryAttr);
-        return returnAttributes;
-    }
-}
-```
-* **Attribute Data Type Note:** `AttributeUtils.createAttribute("summary", summaryResult)` explicitly sets `type = AttributeUtils.DF_STRING` (value `2`). If `new Attribute()` is used without setting `type`, D2FS defaults to `0` (`DF_BOOLEAN`) and converts the summary text to `false`.
+### C. The Server-Side Action & Document Extraction (`AiSummaryAction.java` & `DocumentTextExtractor.java`)
+1. **Text Extraction (`crtext` → `DocumentTextExtractor`):**
+   * First checks `sysObject.getContentEx("crtext", 0)` for a Documentum CTS/xPlore plain-text rendition.
+   * Otherwise reads `sysObject.getContent()` (up to 25 MB) and extracts clean text:
+     * **`.docx`**: Pure-JDK `ZipInputStream` + XXE-safe XML parser reading `word/document.xml`, headers, footers, and tables.
+     * **`.pdf`**: Uses Apache PDFBox (`PDDocument` + `PDFTextStripper`) via reflection if present on Tomcat's classpath, with a built-in pure-Java `FlateDecode` stream fallback.
+   * Normalizes whitespace and control characters to minimize token usage.
+2. **Enterprise Map-Reduce Summarization:**
+   * **Single-Pass (`≤ 60,000` chars):** Sends 1 POST request to `/execute` with the Legal Executive Summary prompt.
+   * **Map-Reduce (`> 60,000` chars):** Splits text on paragraph/sentence boundaries into `50,000`-char chunks (`500`-char overlap, max 10 chunks), runs up to 3 parallel Map POST calls, and synthesizes them with 1 final Reduce POST call.
+3. **Typed Return Attribute:** Uses `AttributeUtils.createAttribute("summary", summaryResponseJson)` (`type = 2 / DF_STRING`) so D2 REST never coerces the JSON string into a `Boolean` (`false`).
 
 ---
 
@@ -219,7 +190,9 @@ var AiSummaryCommand = CommandModel.extend({
     var displayText = rawSummary;
     try {
       var parsed = JSON.parse(rawSummary);
-      if (parsed.summary) { displayText = parsed.summary; }
+      if (parsed.text) { displayText = parsed.text; }
+      else if (parsed.summary) { displayText = parsed.summary; }
+      else if (parsed.response) { displayText = parsed.response; }
     } catch (e) {}
 
     var dialog = new DialogView({
@@ -265,12 +238,12 @@ sequenceDiagram
     UI->>CS: Dispatches D2-CallService
     CS->>D2FS: POST /d2-generic-action-service (objectId, eService, eMethod)
     D2FS->>Java: Invokes AiSummaryAction.execute(context)
-    Java->>DCTM: sysObject.getContent()
-    DCTM-->>Java: Returns document binary/text stream
-    Java->>Java: Builds JSON: {objectId, objectName, content}
-    Java->>AI: POST /api/summarize (JSON payload)
+    Java->>DCTM: sysObject.getContentEx("crtext", 0) or getContent()
+    DCTM-->>Java: Returns DOCX/PDF/text stream
+    Java->>Java: DocumentTextExtractor extracts & normalizes text
+    Java->>AI: POST /execute (Single-Pass <=60k chars, or Map-Reduce >60k chars)
     alt AI Service Online
-        AI-->>Java: HTTP 200 OK {"summary": "Executive summary..."}
+        AI-->>Java: HTTP 200 OK {"text": "Executive summary...", "documentId": "..."}
     else AI Service Offline
         Java->>Java: Generates fallback diagnostic summary
     end
@@ -284,64 +257,59 @@ sequenceDiagram
 
 ## 6. How to Configure & Update the Internal AI Endpoint
 
-In [`AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java), the AI service URL is resolved dynamically in this order of precedence:
+In [`AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java), the AI endpoint and credentials are resolved dynamically in this order of precedence:
 
-1. **Java System Property:** `-Dai.service.url`
-2. **Environment Variable:** `AI_SERVICE_URL`
-3. **Default Fallback:** `http://localhost:5000/api/summarize`
+1. **Java System Property** (`-Dai.service.url`, `-Dai.user.id`, `-Dai.jwt.token`, `-Dai.system.name`, `-Dai.model`)
+2. **Environment Variable** (`AI_SERVICE_URL`, `AI_USER_ID`, `AI_JWT_TOKEN`, `AI_SYSTEM_NAME`, `AI_MODEL`)
+3. **Defaults:**
+   * `AI_SERVICE_URL`: `http://10.176.135.247:8010/execute`
+   * `AI_SYSTEM_NAME`: `Legal`
+   * `AI_MODEL`: `Bedrock Claude Opus 5.5`
 
-### Method 1: Environment Variable (Recommended for Linux Tomcat)
-In your Linux Tomcat's `bin/setenv.sh` (or systemd unit file):
+### Method 1: Environment Variables (Recommended for Linux Tomcat)
+In your Linux Tomcat's `bin/setenv.sh` (or systemd unit file), **never commit `userId` or `jwtToken` to Git**:
 ```bash
-export AI_SERVICE_URL="http://ai-service.yourcompany.corp:8000/api/summarize"
+export AI_SERVICE_URL="http://10.176.135.247:8010/execute"
+export AI_USER_ID="your-user-id"
+export AI_JWT_TOKEN="your-jwt-token"
+# Optional overrides:
+# export AI_SYSTEM_NAME="Legal"
+# export AI_MODEL="Bedrock Claude Opus 5.5"
 ```
 
-### Method 2: Tomcat JVM Argument (`CATALINA_OPTS`)
+### Method 2: Tomcat JVM Arguments (`CATALINA_OPTS`)
 In Tomcat's `bin/setenv.sh` (Linux) or `bin/setenv.bat` (Windows):
 ```bash
 # Linux (setenv.sh)
-CATALINA_OPTS="$CATALINA_OPTS -Dai.service.url=http://ai-service.yourcompany.corp:8000/api/summarize"
+CATALINA_OPTS="$CATALINA_OPTS -Dai.service.url=http://10.176.135.247:8010/execute -Dai.user.id=your-user-id -Dai.jwt.token=your-jwt-token"
 
 # Windows (setenv.bat)
-set "CATALINA_OPTS=%CATALINA_OPTS% -Dai.service.url=http://ai-service.yourcompany.corp:8000/api/summarize"
+set "CATALINA_OPTS=%CATALINA_OPTS% -Dai.service.url=http://10.176.135.247:8010/execute -Dai.user.id=your-user-id -Dai.jwt.token=your-jwt-token"
 ```
 
-### Method 3: Direct Code Configuration
-To change the default directly in code, edit line 26 of [`AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java):
-```java
-if (url == null || url.trim().isEmpty()) {
-    url = "http://your-actual-ai-server:5000/api/summarize";
-}
-```
-
-### Expected Request Payload Sent to Your AI Service:
+### Expected Request Payload Sent to `/execute`:
 ```json
 {
-  "objectId": "090bab418280503ca0",
-  "objectName": "Quarterly_Financial_Report.docx",
-  "content": "Full extracted text content of the document..."
+  "corelationId": "<generated-uuid>",
+  "systemName": "Legal",
+  "userId": "<from AI_USER_ID>",
+  "jwtToken": "<from AI_JWT_TOKEN>",
+  "text": "<extracted clean text from DOCX/PDF>",
+  "prompt": "Provide a clear, concise executive summary of the document content provided...",
+  "documentId": "090bab418280503ca0",
+  "model": "Bedrock Claude Opus 5.5"
 }
 ```
 
-### Expected Response Payload from Your AI Service:
-Your AI endpoint must return HTTP 200 with JSON matching either of these formats:
+### Expected Response Payload from `/execute`:
 ```json
 {
-  "summary": "This document summarizes the financial performance for Q3..."
+  "corelationId": "121",
+  "text": "1. **Executive Overview**\n...",
+  "caseId": null,
+  "status": "Success",
+  "documentId": "090bab418280503ca0"
 }
-```
-*(Or plain text: `"This document summarizes the financial performance..."`)*
-
-### Adding API Keys / Bearer Authentication
-If your internal AI service requires an API key or Bearer token, add `.header("Authorization", ...)` inside `AiSummaryAction.java`:
-```java
-HttpRequest request = HttpRequest.newBuilder()
-        .uri(URI.create(aiServiceUrl))
-        .header("Content-Type", "application/json")
-        .header("Authorization", "Bearer " + System.getenv().getOrDefault("AI_API_KEY", "your-secret-token"))
-        .timeout(Duration.ofSeconds(60))
-        .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
-        .build();
 ```
 
 ---
