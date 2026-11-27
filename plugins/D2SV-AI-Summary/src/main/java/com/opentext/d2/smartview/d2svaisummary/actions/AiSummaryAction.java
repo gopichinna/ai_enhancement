@@ -105,7 +105,10 @@ public class AiSummaryAction implements IPluginAction {
         String jwtToken = getConfig("ai.jwt.token", "AI_JWT_TOKEN", "");
         String model = getConfig("ai.model", "AI_MODEL", "Bedrock Claude Opus 5.5");
 
+        // Force HTTP/1.1 because Java 17 HttpClient's default HTTP/2 (h2c) upgrade
+        // causes FastAPI/Uvicorn servers to drop the POST body (422 body: null).
         HttpClient client = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(15))
                 .build();
 
