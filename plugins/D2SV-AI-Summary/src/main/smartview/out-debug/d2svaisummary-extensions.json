@@ -7,17 +7,26 @@
       }
     }
   },
+  "d2/sdk/commands/node.actions.rules": {
+    "extensions": {
+      "d2svaisummary": [
+        "d2svaisummary/commands/node.actions.rules"
+      ]
+    }
+  },
   "csui/utils/commands": {
     "extensions": {
       "d2svaisummary": [
-        "d2svaisummary/commands/ai.summary.command"
+        "d2svaisummary/commands/ai.summary.command",
+        "d2svaisummary/commands/ai.custom.prompt.command"
       ]
     }
   },
   "d2/sdk/utils/commands": {
     "extensions": {
       "d2svaisummary": [
-        "d2svaisummary/commands/ai.summary.command"
+        "d2svaisummary/commands/ai.summary.command",
+        "d2svaisummary/commands/ai.custom.prompt.command"
       ]
     }
   }

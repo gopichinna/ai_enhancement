@@ -36,13 +36,20 @@ public class AiSummaryAction implements IPluginAction {
     private static final int MAX_PARALLEL_CALLS = 3;
 
     private static final String EXECUTIVE_SUMMARY_PROMPT =
-            "Provide a clear, concise executive summary of the document content provided.\n\n" +
-            "Structure your response using these sections:\n" +
-            "1. Executive Overview: 2-3 sentences summarizing the document's main purpose and conclusion.\n" +
-            "2. Key Points & Findings: Bullet points covering the most important facts, legal/compliance points, or decisions.\n" +
-            "3. Action Items & Obligations: Any required next steps, owners, or deadlines mentioned (state \"None specified\" if none appear).\n" +
-            "4. Key Risks or Open Questions: Any risks, caveats, or unresolved issues noted in the text (omit if none).\n\n" +
-            "Base your summary strictly on the provided text without adding outside assumptions.";
+            "Provide a clear, concise executive summary of the document content provided.";
+
+    private static String resolveDialogTitle(String promptKey) {
+        if (promptKey == null) {
+            return "AI Summary";
+        }
+        switch (promptKey.trim().toLowerCase()) {
+            case "business_events": return "AI Business Events";
+            case "pending_actions": return "AI Pending Actions";
+            case "find_anomaly":    return "AI Find Anomaly";
+            case "summarize":
+            default:                return "AI Summary";
+        }
+    }
 
     private static String getConfig(String sysProp, String envVar, String defaultVal) {
         String val = System.getProperty(sysProp);
@@ -98,6 +105,34 @@ public class AiSummaryAction implements IPluginAction {
             return returnAttributes;
         }
 
+        String customPrompt = null;
+        String promptKey = "summarize";
+        try {
+            if (context.getParameterParser() != null) {
+                customPrompt = context.getParameterParser().getStringParameter("customPrompt");
+                String keyParam = context.getParameterParser().getStringParameter("promptKey");
+                if (keyParam != null && !keyParam.trim().isEmpty()) {
+                    promptKey = keyParam.trim();
+                }
+            }
+        } catch (Exception ignored) {
+            // Parameter not provided; use defaults
+        }
+
+        boolean isCustom = (customPrompt != null && !customPrompt.trim().isEmpty());
+        if (isCustom && !PromptGuardrail.isDocumentRelated(customPrompt, extractedText, objectName)) {
+            LOGGER.warn("AiSummaryAction: Blocked off-topic/unrelated custom prompt for [{}]: {}", objectId, customPrompt);
+            String rejectedMsg = "Prompt ignored: Only questions or instructions related to the selected document (\"" +
+                    objectName + "\") are allowed. Unrelated prompts are not sent to the AI.";
+            returnAttributes.add(AttributeUtils.createAttribute("summary", "{\"text\":\"" + escapeJson(rejectedMsg) + "\"}"));
+            return returnAttributes;
+        }
+
+        String activePrompt = isCustom
+                ? PromptGuardrail.wrapGroundedPrompt(customPrompt)
+                : PromptConfigLoader.getPrompt(promptKey);
+        String dialogTitle = isCustom ? "AI Custom Query" : resolveDialogTitle(promptKey);
+
         // 2. Summarize via Single-Pass or Map-Reduce depending on document size
         String aiServiceUrl = getConfig("ai.service.url", "AI_SERVICE_URL", "http://10.176.135.247:8010/execute");
         String systemName = getConfig("ai.system.name", "AI_SYSTEM_NAME", "Legal");
@@ -115,16 +150,18 @@ public class AiSummaryAction implements IPluginAction {
         String summaryResponseJson;
         try {
             if (extractedText.length() <= SINGLE_PASS_MAX_CHARS) {
-                LOGGER.info("AiSummaryAction: Single-pass summarization ({} chars) for [{}]", extractedText.length(), objectId);
+                LOGGER.info("AiSummaryAction: Single-pass execution ({} chars, customPrompt={}) for [{}]",
+                        extractedText.length(), (customPrompt != null && !customPrompt.trim().isEmpty()), objectId);
                 summaryResponseJson = callAiExecute(
                         client, aiServiceUrl, systemName, userId, jwtToken, model,
-                        objectId, extractedText, EXECUTIVE_SUMMARY_PROMPT
+                        objectId, extractedText, activePrompt
                 );
             } else {
-                LOGGER.info("AiSummaryAction: Map-Reduce summarization ({} chars) for [{}]", extractedText.length(), objectId);
+                LOGGER.info("AiSummaryAction: Map-Reduce execution ({} chars, customPrompt={}) for [{}]",
+                        extractedText.length(), (customPrompt != null && !customPrompt.trim().isEmpty()), objectId);
                 summaryResponseJson = summarizeWithMapReduce(
                         client, aiServiceUrl, systemName, userId, jwtToken, model,
-                        objectId, objectName, extractedText
+                        objectId, objectName, extractedText, activePrompt
                 );
             }
         } catch (Exception ex) {
@@ -139,13 +176,14 @@ public class AiSummaryAction implements IPluginAction {
         }
 
         returnAttributes.add(AttributeUtils.createAttribute("summary", summaryResponseJson));
+        returnAttributes.add(AttributeUtils.createAttribute("title", dialogTitle));
         return returnAttributes;
     }
 
     private String summarizeWithMapReduce(
             HttpClient client, String aiServiceUrl, String systemName,
             String userId, String jwtToken, String model,
-            String objectId, String objectName, String fullText) throws Exception {
+            String objectId, String objectName, String fullText, String finalPrompt) throws Exception {
 
         List<String> chunks = chunkText(fullText, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS, MAX_CHUNKS);
         int totalChunks = chunks.size();
@@ -189,8 +227,8 @@ public class AiSummaryAction implements IPluginAction {
             }
 
             String reducePrompt = "Below are section-by-section summaries of a large document. " +
-                    "Synthesize them into one cohesive, non-redundant executive summary.\n\n" +
-                    EXECUTIVE_SUMMARY_PROMPT;
+                    "Use them to answer/fulfill the following instruction accurately without redundancy:\n\n" +
+                    finalPrompt;
 
             return callAiExecute(
                     client, aiServiceUrl, systemName, userId, jwtToken, model,

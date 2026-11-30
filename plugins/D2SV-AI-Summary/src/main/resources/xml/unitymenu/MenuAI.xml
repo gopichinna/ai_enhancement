@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<menu>
+  <menuitem id="ai_summarize">
+    <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.actions.U4Generic"
+                    eService="com.opentext.d2.smartview.d2svaisummary.actions.AiSummaryAction"
+                    eMethod="execute"
+                    eMode="SINGLE"
+                    promptKey="summarize"
+                    rAction="d2svaisummary/commands/ai.summary.command:execute"
+                    rType="JS"/>
+    <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
+  </menuitem>
+
+  <menuitem id="ai_business_events">
+    <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.actions.U4Generic"
+                    eService="com.opentext.d2.smartview.d2svaisummary.actions.AiSummaryAction"
+                    eMethod="execute"
+                    eMode="SINGLE"
+                    promptKey="business_events"
+                    rAction="d2svaisummary/commands/ai.summary.command:execute"
+                    rType="JS"/>
+    <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
+  </menuitem>
+
+  <menuitem id="ai_pending_actions">
+    <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.actions.U4Generic"
+                    eService="com.opentext.d2.smartview.d2svaisummary.actions.AiSummaryAction"
+                    eMethod="execute"
+                    eMode="SINGLE"
+                    promptKey="pending_actions"
+                    rAction="d2svaisummary/commands/ai.summary.command:execute"
+                    rType="JS"/>
+    <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
+  </menuitem>
+
+  <menuitem id="ai_find_anomaly">
+    <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.actions.U4Generic"
+                    eService="com.opentext.d2.smartview.d2svaisummary.actions.AiSummaryAction"
+                    eMethod="execute"
+                    eMode="SINGLE"
+                    promptKey="find_anomaly"
+                    rAction="d2svaisummary/commands/ai.summary.command:execute"
+                    rType="JS"/>
+    <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
+  </menuitem>
+
+  <menuitem id="ai_custom_prompt">
+    <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.events.U4Publish"
+                    event="D2SV_AI_CUSTOM_PROMPT"/>
+    <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
+  </menuitem>
+</menu>

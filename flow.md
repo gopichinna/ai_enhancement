@@ -31,11 +31,16 @@ This document serves as the **master blueprint and runtime guide**. If you are o
 
 This project delivers an enterprise **AI Summary** feature inside OpenText Documentum D2 SmartView:
 
-1. **Smart Context Menu Integration:** When a user selects **exactly one document** in any SmartView Doclist, Search Results, or Folder view, a new menu item **`AI Summary`** is dynamically displayed. It is strictly hidden or disabled when selecting folders, cabinets, repositories, or multiple items.
-2. **Server-Side Content Extraction:** When clicked, SmartView triggers Documentum D2's `U4Generic` action framework. The backend Java service (`AiSummaryAction.java`) connects to the Documentum repository via DFC (`IDfSysObject`), extracts the document's **actual content stream** from the filestore, and reads its metadata (`r_object_id`, `object_name`).
-3. **Internal AI POST Call:** The server sends an HTTP POST request carrying the document text and metadata to your enterprise internal AI Summary service (`/api/summarize`).
-4. **Interactive Modal Presentation:** Upon receiving the AI response (`{"summary": "..."}`), SmartView launches a high-fidelity modal dialog (`DialogView` + Marionette + Handlebars) displaying the formatted executive summary with a 1-click **"Copy Summary"** button.
-5. **Graceful Offline Fallback:** If the internal AI service is temporarily offline or unreachable, the action returns a detailed diagnostic summary showing document details, extracted text length, and clear instructions for endpoint connectivity instead of crashing.
+1. **Smart `AI` Dropdown Menu (Document-Only):** When a user selects **exactly one document** in SmartView, the **`AI`** dropdown menu (`MenuAI.xml`) exposes 5 actions:
+   * **Summarize** — Executive summary of the document
+   * **Business Events** — Highlights key business events, milestones, and transactions
+   * **Pending Actions** — Extracts open tasks, owners, deadlines, and follow-ups
+   * **Find Anomaly** — Detects wrong dates, inconsistencies, contradictions, and missing fields
+   * **Custom Query** — Interactive prompt modal protected by a **Document-Only Guardrail** (`PromptGuardrail.java`) that blocks unrelated/off-topic prompts before calling the AI service
+2. **Hot-Reloaded Prompt Configuration (`ai-prompts.properties`):** Prompts 1–4 live in `ai-prompts.properties` and can be edited in `<TOMCAT_HOME>/conf/ai-prompts.properties` without rebuilding or restarting Tomcat.
+3. **Server-Side Content Extraction:** `AiSummaryAction.java` + `DocumentTextExtractor.java` read `crtext` renditions or parse `.docx` / `.pdf` streams inside Tomcat via DFC (`IDfSysObject`).
+4. **Internal AI POST & Map-Reduce:** Sends HTTP/1.1 POST calls (`Single-Pass` `≤ 60K` chars or parallel `Map-Reduce` `> 60K` chars) to `/execute` (`Bedrock Claude Opus 5.5`).
+5. **Interactive Modal & Clipboard Copy:** Renders the response in a SmartUI `DialogView` with a modal-safe 1-click **Copy** button that works over plain HTTP.
 
 ---
 
@@ -83,42 +88,44 @@ All plugin code is located in **`plugins/D2SV-AI-Summary`**:
 |---|---|---|---|
 | 1 | [`pom.xml`](pom.xml) | Root POM | Multi-module parent declaring cross-platform dynamic `${maven.multiModuleProjectDirectory}/lib` and system `npm` execution. |
 | 2 | [`plugins/D2SV-AI-Summary/pom.xml`](plugins/D2SV-AI-Summary/pom.xml) | Submodule POM | Configures Antrun Grunt compile, resource bundling, and packaging into `dist/D2SV-AI-Summary-1.0.0.jar`. |
-| 3 | [`src/main/resources/xml/unitymenu/MenuContextDelta.xml`](plugins/D2SV-AI-Summary/src/main/resources/xml/unitymenu/MenuContextDelta.xml) | XML Delta | Injects `<menuitem id="ai_summary">` into `MenuContext`, enforces `<condition class="...IsDocument">`, and maps to `U4Generic`. |
-| 4 | [`src/main/resources/strings/menu/MenuContext/MenuContext_en.properties`](plugins/D2SV-AI-Summary/src/main/resources/strings/menu/MenuContext/MenuContext_en.properties) | Properties | English label: `ai_summary = AI Summary`. |
-| 5 | [`src/main/java/.../actions/DocumentTextExtractor.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/DocumentTextExtractor.java) | Java | Extracts & normalizes text from `.docx` (OpenXML), `.pdf` (PDFBox via reflection or pure-Java fallback), and plain text streams. |
-| 6 | [`src/main/java/.../actions/AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java) | Java | Checks `crtext` / `DocumentTextExtractor`, runs Single-Pass or Map-Reduce chunked POSTs to `/execute`, and returns `DF_STRING`. |
-| 6 | [`src/main/java/.../D2SVAiSummaryPlugin.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/D2SVAiSummaryPlugin.java) | Java | Implements `ID2fsPlugin` for runtime discovery by D2FS plugin manager. |
-| 7 | [`src/main/resources/smartview/SmartView.properties`](plugins/D2SV-AI-Summary/src/main/resources/smartview/SmartView.properties) | Properties | Binds Java plugin to UI namespace `d2svaisummary` and bundle `d2svaisummary-bundle`. |
-| 8 | [`src/main/smartview/src/d2svaisummary-init.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/d2svaisummary-init.js) | JS Init Hook | Raw IIFE script loaded by SmartView on page boot to hold startup, register extensions, and register bundle index. |
-| 9 | [`src/main/smartview/src/d2svaisummary-extensions.json`](plugins/D2SV-AI-Summary/src/main/smartview/src/d2svaisummary-extensions.json) | JSON | Registers `d2svaisummary` in `d2/sdk/models/module.collection` and `d2/sdk/utils/commands`. |
-| 10 | [`src/main/smartview/src/commands/ai.summary.command.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/commands/ai.summary.command.js) | JS Command | Enforces client-side document selection (`enabled`), receives summary payload, and launches `DialogView`. |
-| 11 | [`src/main/smartview/src/dialogs/ai.summary.dialog.view.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/dialogs/ai.summary.dialog.view.js) | Marionette View | Controller for modal dialog body, mapping template variables. |
-| 12 | [`src/main/smartview/src/dialogs/impl/ai.summary.dialog.hbs`](plugins/D2SV-AI-Summary/src/main/smartview/src/dialogs/impl/ai.summary.dialog.hbs) | Handlebars | HTML structure of the summary modal (document header badge, scrollable summary box). |
+| 3 | [`src/main/resources/xml/unitymenu/MenuContextDelta.xml`](plugins/D2SV-AI-Summary/src/main/resources/xml/unitymenu/MenuContextDelta.xml) | XML Delta | Injects `<menuitem id="ai_menu" src="MenuAI">` into `MenuContext` with `IsDocument` condition. |
+| 4 | [`src/main/resources/xml/unitymenu/MenuAI.xml`](plugins/D2SV-AI-Summary/src/main/resources/xml/unitymenu/MenuAI.xml) | XML Menu | Defines the 5 submenu items (`Summarize`, `Business Events`, `Pending Actions`, `Find Anomaly`, `Custom Query`). |
+| 5 | [`src/main/resources/strings/menu/MenuContext/MenuContext_en.properties`](plugins/D2SV-AI-Summary/src/main/resources/strings/menu/MenuContext/MenuContext_en.properties) & [`MenuAI_en.properties`](plugins/D2SV-AI-Summary/src/main/resources/strings/menu/MenuAI/MenuAI_en.properties) | Properties | English labels for `AI` menu and its 5 submenu actions. |
+| 6 | [`src/main/resources/ai-prompts.properties`](plugins/D2SV-AI-Summary/src/main/resources/ai-prompts.properties) | Properties | Externalizable prompt templates (`prompt.summarize`, `prompt.business_events`, `prompt.pending_actions`, `prompt.find_anomaly`). |
+| 7 | [`src/main/java/.../actions/PromptConfigLoader.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/PromptConfigLoader.java) | Java | Hot-reloads `ai-prompts.properties` from `<TOMCAT_HOME>/conf/` or `AI_PROMPTS_FILE`, falling back to classpath. |
+| 8 | [`src/main/java/.../actions/PromptGuardrail.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/PromptGuardrail.java) | Java | Blocks off-topic, coding, trivia, and prompt-injection custom queries before any AI call. |
+| 9 | [`src/main/java/.../actions/DocumentTextExtractor.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/DocumentTextExtractor.java) | Java | Extracts & normalizes text from `.docx` (OpenXML), `.pdf` (PDFBox via reflection or pure-Java fallback), and plain text streams. |
+| 10 | [`src/main/java/.../actions/AiSummaryAction.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/actions/AiSummaryAction.java) | Java | Checks `crtext` / `DocumentTextExtractor`, runs Single-Pass or Map-Reduce chunked POSTs to `/execute`, and returns `DF_STRING`. |
+| 11 | [`src/main/java/.../D2SVAiSummaryPlugin.java`](plugins/D2SV-AI-Summary/src/main/java/com/opentext/d2/smartview/d2svaisummary/D2SVAiSummaryPlugin.java) | Java | Implements `ID2fsPlugin` for runtime discovery by D2FS plugin manager. |
+| 12 | [`src/main/resources/smartview/SmartView.properties`](plugins/D2SV-AI-Summary/src/main/resources/smartview/SmartView.properties) | Properties | Binds Java plugin to UI namespace `d2svaisummary` and bundle `d2svaisummary-bundle`. |
+| 13 | [`src/main/smartview/src/d2svaisummary-init.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/d2svaisummary-init.js) | JS Init Hook | Raw IIFE script loaded by SmartView on page boot to hold startup, register extensions, and register bundle index. |
+| 14 | [`src/main/smartview/src/d2svaisummary-extensions.json`](plugins/D2SV-AI-Summary/src/main/smartview/src/d2svaisummary-extensions.json) | JSON | Registers `d2svaisummary` in `d2/sdk/models/module.collection`, `node.actions.rules`, and `commands`. |
+| 15 | [`src/main/smartview/src/utils/ai.helpers.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/utils/ai.helpers.js) | JS Util | Shared document-selection guard, response parser, and modal-safe clipboard copy (for plain HTTP). |
+| 16 | [`src/main/smartview/src/commands/ai.summary.command.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/commands/ai.summary.command.js) & [`ai.custom.prompt.command.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/commands/ai.custom.prompt.command.js) | JS Commands | Handles submenu results and launches the interactive Custom Query dialog (`node.actions.rules.js`). |
+| 17 | [`src/main/smartview/src/dialogs/ai.summary.dialog.view.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/dialogs/ai.summary.dialog.view.js) & [`ai.custom.prompt.dialog.view.js`](plugins/D2SV-AI-Summary/src/main/smartview/src/dialogs/ai.custom.prompt.dialog.view.js) | Marionette Views | Controllers and Handlebars templates for result and Custom Query modals. |
 
 ---
 
 ## 4. Deep-Dive: How Every Component Works
 
-### A. The Menu Definition & Document-Only Condition (`MenuContextDelta.xml`)
+### A. The `AI` Dropdown Menu & Submenu (`MenuContextDelta.xml` & `MenuAI.xml`)
 ```xml
-<?xml version="1.0" encoding="UTF-8"?>
+<!-- MenuContextDelta.xml -->
 <delta>
   <insert position-after="menuContextCopyLink">
-    <menuitem id="ai_summary">
-      <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.actions.U4Generic"
-                      eService="com.opentext.d2.smartview.d2svaisummary.actions.AiSummaryAction"
-                      eMethod="execute"
-                      eMode="SINGLE"
-                      rAction="d2svaisummary/commands/ai.summary.command:execute"
-                      rType="JS"/>
+    <menuitem id="ai_menu" src="MenuAI" promoted="true">
       <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
     </menuitem>
   </insert>
 </delta>
 ```
-* **`<condition class="...IsDocument" equals="true" showifinvalid="false"/>`**: Crucial D2FS condition. Without this condition, D2 attaches the menu delta to every single repository object (including folders and cabinets). With this condition, D2FS filters out anything that is not a document.
-* `eService` & `eMethod`: Fully qualified class and method invoked on the Tomcat backend.
-* `rType="JS"` & `rAction="...:execute"`: SmartView RequireJS module and callback function executed in the browser after the backend action finishes.
+* `MenuAI.xml` defines 5 submenu items:
+  1. `ai_summarize` (`promptKey="summarize"`)
+  2. `ai_business_events` (`promptKey="business_events"`)
+  3. `ai_pending_actions` (`promptKey="pending_actions"`)
+  4. `ai_find_anomaly` (`promptKey="find_anomaly"`)
+  5. `ai_custom_prompt` (`U4Publish` event `D2SV_AI_CUSTOM_PROMPT` → `ai.custom.prompt.command.js`)
+* **`<condition class="...IsDocument" equals="true" showifinvalid="false"/>`**: Ensures the `AI` menu and its items only appear when a document is selected (never on folders or cabinets).
 
 ---
 
@@ -286,6 +293,11 @@ CATALINA_OPTS="$CATALINA_OPTS -Dai.service.url=http://10.176.135.247:8010/execut
 # Windows (setenv.bat)
 set "CATALINA_OPTS=%CATALINA_OPTS% -Dai.service.url=http://10.176.135.247:8010/execute -Dai.user.id=your-user-id -Dai.jwt.token=your-jwt-token"
 ```
+
+### Method 3: Hot-Reloaded Prompts File (No Rebuild or Tomcat Restart)
+To tweak any of the 4 built-in prompts (`prompt.summarize`, `prompt.business_events`, `prompt.pending_actions`, `prompt.find_anomaly`) without rebuilding the JAR or restarting Tomcat:
+1. Copy [`ai-prompts.properties`](plugins/D2SV-AI-Summary/src/main/resources/ai-prompts.properties) to **`<TOMCAT_HOME>/conf/ai-prompts.properties`** (or set `-Dai.prompts.file=/path/to/ai-prompts.properties` / env var `AI_PROMPTS_FILE`).
+2. Edit and save the file—`PromptConfigLoader.java` reads the external file on every request.
 
 ### Expected Request Payload Sent to `/execute`:
 ```json
