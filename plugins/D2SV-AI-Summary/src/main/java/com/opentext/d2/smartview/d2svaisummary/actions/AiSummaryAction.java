@@ -132,6 +132,11 @@ public class AiSummaryAction implements IPluginAction {
                 ? PromptGuardrail.wrapGroundedPrompt(customPrompt)
                 : PromptConfigLoader.getPrompt(promptKey);
         String dialogTitle = isCustom ? "AI Custom Query" : resolveDialogTitle(promptKey);
+        // Include promptKey/hash in documentId so the AI gateway's documentId cache
+        // does not return Summarize's cached response for Business Events, Pending Actions, etc.
+        String aiDocumentId = isCustom
+                ? objectId + "_custom_" + Integer.toHexString(customPrompt.trim().hashCode())
+                : objectId + "_" + promptKey.trim().toLowerCase();
 
         // 2. Summarize via Single-Pass or Map-Reduce depending on document size
         String aiServiceUrl = getConfig("ai.service.url", "AI_SERVICE_URL", "http://10.176.135.247:8010/execute");
@@ -150,18 +155,18 @@ public class AiSummaryAction implements IPluginAction {
         String summaryResponseJson;
         try {
             if (extractedText.length() <= SINGLE_PASS_MAX_CHARS) {
-                LOGGER.info("AiSummaryAction: Single-pass execution ({} chars, customPrompt={}) for [{}]",
-                        extractedText.length(), (customPrompt != null && !customPrompt.trim().isEmpty()), objectId);
+                LOGGER.info("AiSummaryAction: Single-pass execution ({} chars, customPrompt={}, aiDocId={})",
+                        extractedText.length(), isCustom, aiDocumentId);
                 summaryResponseJson = callAiExecute(
                         client, aiServiceUrl, systemName, userId, jwtToken, model,
-                        objectId, extractedText, activePrompt
+                        aiDocumentId, extractedText, activePrompt
                 );
             } else {
-                LOGGER.info("AiSummaryAction: Map-Reduce execution ({} chars, customPrompt={}) for [{}]",
-                        extractedText.length(), (customPrompt != null && !customPrompt.trim().isEmpty()), objectId);
+                LOGGER.info("AiSummaryAction: Map-Reduce execution ({} chars, customPrompt={}, aiDocId={})",
+                        extractedText.length(), isCustom, aiDocumentId);
                 summaryResponseJson = summarizeWithMapReduce(
                         client, aiServiceUrl, systemName, userId, jwtToken, model,
-                        objectId, objectName, extractedText, activePrompt
+                        aiDocumentId, objectName, extractedText, activePrompt
                 );
             }
         } catch (Exception ex) {

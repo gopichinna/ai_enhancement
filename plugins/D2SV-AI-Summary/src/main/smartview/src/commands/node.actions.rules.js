@@ -3,7 +3,8 @@ define([], function () {
 
   return [
     {
-      command_key: 'D2-SubMenu',
+      // Use a unique command_key not in d2/commands/node.actions.rules ckBlacklist
+      command_key: 'AiMenu',
       decides: function (item) {
         return item && item.properties && item.properties.subMenuType === 'MenuAI';
       }
