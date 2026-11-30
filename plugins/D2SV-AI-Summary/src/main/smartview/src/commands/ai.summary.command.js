@@ -46,7 +46,7 @@ define([
         buttons: [
           {
             id: 'copyBtn',
-            label: 'Copy Summary',
+            label: 'Copy Response',
             variant: 'primary',
             click: function (_args) {
               AiHelpers.copyTextToClipboard(displayText, dialog.el);

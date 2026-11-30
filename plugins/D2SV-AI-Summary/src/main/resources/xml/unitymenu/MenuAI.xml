@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <menu>
+  <!-- First item acts as the parent dropdown label ("AI") in SmartView's flyout toolbar -->
+  <menuitem id="ai_parent">
+    <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.events.U4Publish"
+                    event="D2SV_AI_MENU_ROOT"/>
+    <condition class="com.emc.d2fs.dctm.ui.conditions.typeparts.IsDocument" equals="true" showifinvalid="false"/>
+  </menuitem>
+
   <menuitem id="ai_summarize">
     <dynamic-action class="com.emc.d2fs.dctm.ui.dynamicactions.actions.U4Generic"
                     eService="com.opentext.d2.smartview.d2svaisummary.actions.AiSummaryAction"

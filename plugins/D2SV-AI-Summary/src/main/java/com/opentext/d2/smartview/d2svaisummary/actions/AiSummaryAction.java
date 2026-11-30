@@ -35,9 +35,6 @@ public class AiSummaryAction implements IPluginAction {
     private static final int MAX_CHUNKS = 10;
     private static final int MAX_PARALLEL_CALLS = 3;
 
-    private static final String EXECUTIVE_SUMMARY_PROMPT =
-            "Provide a clear, concise executive summary of the document content provided.";
-
     private static String resolveDialogTitle(String promptKey) {
         if (promptKey == null) {
             return "AI Summary";

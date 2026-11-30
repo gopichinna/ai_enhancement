@@ -17,6 +17,7 @@
   "csui/utils/commands": {
     "extensions": {
       "d2svaisummary": [
+        "d2svaisummary/commands/ai.menu.root.command",
         "d2svaisummary/commands/ai.summary.command",
         "d2svaisummary/commands/ai.custom.prompt.command"
       ]
@@ -25,6 +26,7 @@
   "d2/sdk/utils/commands": {
     "extensions": {
       "d2svaisummary": [
+        "d2svaisummary/commands/ai.menu.root.command",
         "d2svaisummary/commands/ai.summary.command",
         "d2svaisummary/commands/ai.custom.prompt.command"
       ]

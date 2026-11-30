@@ -146,10 +146,9 @@ csui.define('d2svaisummary/commands/node.actions.rules',[], function () {
 
   return [
     {
-      // Use a unique command_key not in d2/commands/node.actions.rules ckBlacklist
-      command_key: 'AiMenu',
-      decides: function (item) {
-        return item && item.properties && item.properties.subMenuType === 'MenuAI';
+      command_key: 'AiMenuRoot',
+      equals: {
+        action: 'D2SV_AI_MENU_ROOT'
       }
     },
     {
@@ -159,6 +158,31 @@ csui.define('d2svaisummary/commands/node.actions.rules',[], function () {
       }
     }
   ];
+});
+
+
+csui.define('d2svaisummary/commands/ai.menu.root.command',[
+  'nuc/lib/jquery',
+  'd2/sdk/commands/command',
+  'd2svaisummary/utils/ai.helpers'
+], function ($, CommandModel, AiHelpers) {
+  'use strict';
+
+  return CommandModel.extend({
+    defaults: {
+      signature: 'AiMenuRoot',
+      command_key: 'AiMenuRoot',
+      scope: 'single'
+    },
+
+    enabled: function (status) {
+      return AiHelpers.isSingleDocumentSelected(status);
+    },
+
+    execute: function (_status) {
+      return $.Deferred().resolve().promise();
+    }
+  });
 });
 
 
@@ -174,7 +198,7 @@ var t = Handlebars.template({"compiler":[8,">= 4.3.0"],"main":function(container
 
   return "<div class=\"ai-summary-modal-container\" style=\"padding: 16px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;\">\n  \n  <div style=\"background-color: #f0f7fb; border-left: 4px solid #0072aa; padding: 10px 14px; margin-bottom: 14px; border-radius: 4px;\">\n    <strong>Document:</strong> <span style=\"color: #0072aa; font-weight: 600;\">"
     + container.escapeExpression(((helper = (helper = lookupProperty(helpers,"objectName") || (depth0 != null ? lookupProperty(depth0,"objectName") : depth0)) != null ? helper : container.hooks.helperMissing),(typeof helper === "function" ? helper.call(depth0 != null ? depth0 : (container.nullContext || {}),{"name":"objectName","hash":{},"loc":{"start":{"line":4,"column":79},"end":{"line":4,"column":93}}}) : helper)))
-    + "</span>\n  </div>\n\n  <div style=\"font-weight: 600; margin-bottom: 6px; color: #333;\">AI Executive Summary:</div>\n\n  <div class=\"summary-text-area\" \n       style=\"max-height: 380px; overflow-y: auto; background-color: #fff; border: 1px solid #ccd1d5; border-radius: 4px; padding: 14px; font-size: 14px; line-height: 1.6; color: #222; white-space: pre-wrap;\">"
+    + "</span>\n  </div>\n\n  <div style=\"font-weight: 600; margin-bottom: 6px; color: #333;\">AI Response:</div>\n\n  <div class=\"summary-text-area\" \n       style=\"max-height: 380px; overflow-y: auto; background-color: #fff; border: 1px solid #ccd1d5; border-radius: 4px; padding: 14px; font-size: 14px; line-height: 1.6; color: #222; white-space: pre-wrap;\">"
     + container.escapeExpression(((helper = (helper = lookupProperty(helpers,"summaryText") || (depth0 != null ? lookupProperty(depth0,"summaryText") : depth0)) != null ? helper : container.hooks.helperMissing),(typeof helper === "function" ? helper.call(depth0 != null ? depth0 : (container.nullContext || {}),{"name":"summaryText","hash":{},"loc":{"start":{"line":10,"column":209},"end":{"line":10,"column":224}}}) : helper)))
     + "</div>\n\n</div>\n";
 }});
@@ -251,7 +275,7 @@ csui.define('d2svaisummary/commands/ai.summary.command',[
         buttons: [
           {
             id: 'copyBtn',
-            label: 'Copy Summary',
+            label: 'Copy Response',
             variant: 'primary',
             click: function (_args) {
               AiHelpers.copyTextToClipboard(displayText, dialog.el);
@@ -483,6 +507,7 @@ csui.define('d2svaisummary/commands/ai.custom.prompt.command',[
 csui.define('bundles/d2svaisummary-bundle',[
   'd2svaisummary/utils/ai.helpers',
   'd2svaisummary/commands/node.actions.rules',
+  'd2svaisummary/commands/ai.menu.root.command',
   'd2svaisummary/commands/ai.summary.command',
   'd2svaisummary/commands/ai.custom.prompt.command',
   'd2svaisummary/dialogs/ai.summary.dialog.view',
